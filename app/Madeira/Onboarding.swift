@@ -6,13 +6,16 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// First-run setup for JIT, Steam sign-in and Madeira Dock (docs/LIBRARY.md).
+// First-run setup for JIT, Steam sign-in, Madeira Dock, Wine Mono and the Visual C++
+// runtime (docs/LIBRARY.md).
 // On a new install, and once after an update that raises the setup revision
 // (`madeiraOnboardingRevision` in UserDefaults, which iOS removes with the app,
 // is below OnboardingRules.revision), the library opens a full-screen setup: welcome, JIT,
 // Steam sign-in, Valve's client components for Madeira Dock (only when Dock is
-// available), done. Every step can be skipped. Settings › JIT or Settings ›
-// Steam can reopen it. env.MADEIRA_ONBOARDING = 0 never opens it.
+// available), Wine Mono (only when this device has none), Microsoft's Visual C++ runtime
+// (only while the prefix lacks it), done. After an update, only the pages added since the
+// revision this device last saw are shown. Every step can be skipped. Settings › JIT or
+// Settings › Steam can reopen it in full. env.MADEIRA_ONBOARDING = 0 never opens it.
 //
 // The JIT page offers three ways in (in-app pairing on iOS 27, a pairing
 // file from a computer, StikDebug), each with its own numbered steps. It stores
@@ -21,8 +24,9 @@ import UniformTypeIdentifiers
 // Sign-in goes through SteamSignIn (the
 // token stays in its Keychain store) and the components through
 // MadeiraDockModel.prepareClient(), which downloads and verifies files without
-// starting Wine. Setup starts no Wine session and changes no JIT pool, engine
-// switch or launch configuration.
+// starting Wine; the Visual C++ runtime through VCRedistModel.install(), which takes the
+// DLLs out of Microsoft's installers on the device. Setup starts no Wine session and
+// changes no JIT pool, engine switch or launch configuration.
 // Log tag: [onboarding] (no account names, tokens or paths).
 
 // MARK: - Rules (Foundation and MadeiraConfig only; tests/host/check-onboarding.py compiles this part)
@@ -32,33 +36,53 @@ enum OnboardingRules {
     /// release whose setup every existing install should see once.
     static let revisionKey = "madeiraOnboardingRevision"
     /// 1 was the first setup, stored as `madeiraOnboardingDone` (no longer read); 2 adds
-    /// Install LocalDevVPN, on-device pairing and the Madeira JIT shortcut.
-    static let revision = 2
+    /// Install LocalDevVPN, on-device pairing and the Madeira JIT shortcut; 3 adds the
+    /// Wine Mono download.
+    static let revision = 4
 
     /// `env.MADEIRA_ONBOARDING = 0` (madeira.cfg or the environment) never opens
     /// setup and hides "Run setup again". On by default.
     static var enabled: Bool { MadeiraConfig.flag("MADEIRA_ONBOARDING") }
 
     enum Step: String, CaseIterable {
-        case welcome, localDevVPN = "localdevvpn", jit, signIn = "sign-in", dockClient = "dock-client", done
+        case welcome, localDevVPN = "localdevvpn", jit, signIn = "sign-in", dockClient = "dock-client",
+             wineMono = "wine-mono", vcRedist = "vc-redist", done
+
+        /// The revision whose setup first had this page.
+        var introduced: Int {
+            switch self {
+            case .localDevVPN: return 2
+            case .wineMono: return 3
+            case .vcRedist: return 4
+            default: return 1
+            }
+        }
     }
 
     /// LocalDevVPN comes first when it is not installed (`localDevVPN`): every JIT way
     /// reaches this device through it. JIT is always offered. Sign-in is offered when
     /// Steam sign-in is enabled, or when Madeira Dock is available (Dock needs a
-    /// sign-in). Valve's client components are offered only when Dock is available.
-    static func steps(signIn: Bool, dock: Bool, localDevVPN: Bool = false) -> [Step] {
+    /// sign-in). Valve's client components are offered only when Dock is available,
+    /// Wine Mono only when this device has none (`wineMono`), the Visual C++ runtime only
+    /// when the prefix does not have it yet (`vcRedist`). With `since` (the revision this
+    /// device last saw, after an update) only the pages added after it are offered.
+    static func steps(signIn: Bool, dock: Bool, localDevVPN: Bool = false, wineMono: Bool = false,
+                      vcRedist: Bool = false, since: Int = 0) -> [Step] {
         var list: [Step] = [.welcome]
         if localDevVPN { list.append(.localDevVPN) }
         list.append(.jit)
         if signIn || dock { list.append(.signIn) }
         if dock { list.append(.dockClient) }
-        return list + [.done]
+        if wineMono { list.append(.wineMono) }
+        if vcRedist { list.append(.vcRedist) }
+        list.append(.done)
+        return since > 0 ? list.filter { $0 == .welcome || $0 == .done || $0.introduced > since } : list
     }
 
     /// Whether there is anything to set up between the welcome and done pages.
     static func hasSetup(_ steps: [Step]) -> Bool {
-        steps.contains(.jit) || steps.contains(.signIn) || steps.contains(.dockClient)
+        steps.contains(.jit) || steps.contains(.signIn) || steps.contains(.dockClient) || steps.contains(.wineMono)
+            || steps.contains(.vcRedist)
     }
 
     /// Whether setup opens by itself when the library appears.
@@ -98,11 +122,26 @@ enum OnboardingRules {
     /// LocalDevVPN was missing when setup opened, so its page is offered. Fixed for that
     /// run of setup: installing it on the way does not renumber the steps.
     private var offerLocalDevVPN = false
-    var steps: [Step] {
-        OnboardingRules.steps(signIn: SteamSignIn.isEnabled, dock: MadeiraDock.enabled, localDevVPN: offerLocalDevVPN)
+    /// The same for Wine Mono: offered when this device had none when setup opened.
+    private var offerWineMono = !WineMonoModel.available
+    /// The same for the Visual C++ runtime (VCRedist.swift): offered, when its switch is on,
+    /// while the device does not hold the pinned runtime.
+    private var offerVCRedist = false
+    /// The revision this device had seen when setup opened by itself after an update (only
+    /// the pages added since are shown); 0 for a new install and for Run setup again.
+    @Published private(set) var since = 0
+    var steps: [Step] { steps(since: since) }
+    private func steps(since: Int) -> [Step] {
+        OnboardingRules.steps(signIn: SteamSignIn.isEnabled, dock: MadeiraDock.enabled, localDevVPN: offerLocalDevVPN,
+                              wineMono: offerWineMono, vcRedist: offerVCRedist, since: since)
+    }
+    private static func vcRedistOffered() -> Bool {
+        guard VCRedistModel.enabled else { return false }
+        VCRedistModel.shared.refresh()
+        return !VCRedistModel.shared.complete
     }
     /// Setup can be opened: enabled, and something to set up.
-    var available: Bool { Self.enabled && OnboardingRules.hasSetup(steps) }
+    var available: Bool { Self.enabled && OnboardingRules.hasSetup(steps(since: 0)) }
 
     private init() {}
 
@@ -111,17 +150,22 @@ enum OnboardingRules {
     func presentIfNeeded() {
         guard !considered else { return }
         considered = true
-        guard OnboardingRules.shouldShow(seen: Self.seen, enabled: Self.enabled, steps: steps) else { return }
-        open(reason: "revision \(Self.seen)->\(OnboardingRules.revision)")
+        offerWineMono = !WineMonoModel.available
+        offerVCRedist = Self.vcRedistOffered()
+        guard OnboardingRules.shouldShow(seen: Self.seen, enabled: Self.enabled, steps: steps(since: Self.seen)) else { return }
+        open(reason: "revision \(Self.seen)->\(OnboardingRules.revision)", since: Self.seen)
     }
 
     /// Settings › Steam › Run setup again.
-    func rerun() { open(reason: "settings") }
+    func rerun() { open(reason: "settings", since: 0) }
 
-    private func open(reason: String) {
+    private func open(reason: String, since: Int) {
         // Never over a running session.
         guard available, LibraryModel.shared.current == nil, wine_process_is_running() == 0 else { return }
         offerLocalDevVPN = !LocalDevVPN.isInstalled
+        offerWineMono = !WineMonoModel.available
+        offerVCRedist = Self.vcRedistOffered()
+        self.since = since
         LogStore.shared.log("[onboarding] shown reason=\(reason) steps=\(steps.map(\.rawValue).joined(separator: ","))")
         go(.welcome)
         presented = true
@@ -165,6 +209,8 @@ struct OnboardingView: View {
     @ObservedObject private var signIn = SteamSignInModel.shared
     @ObservedObject private var dock = MadeiraDockModel.shared
     @ObservedObject private var shortcut = JITNetworkShortcut.shared
+    @ObservedObject private var mono = WineMonoModel.shared
+    @ObservedObject private var redist = VCRedistModel.shared
     @State private var showSignIn = false
     @State private var importingPairingFile = false
     @State private var pairingImportError: String?
@@ -195,6 +241,8 @@ struct OnboardingView: View {
                     case .jit: jitPage
                     case .signIn: signInPage
                     case .dockClient: dockClientPage
+                    case .wineMono: wineMonoPage
+                    case .vcRedist: vcRedistPage
                     case .done: donePage
                     }
                 }
@@ -272,16 +320,24 @@ struct OnboardingView: View {
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 20) {
             Image(systemName: "gamecontroller.fill").font(.system(size: 52)).foregroundStyle(.tint).accessibilityHidden(true)
-            Text("Welcome to Madeira").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-            Text("Madeira runs Windows games on your \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone").")
-                .font(.title3)
-            Text("A few optional steps get you ready:").foregroundStyle(.secondary)
+            if model.since > 0 {
+                // After an update: only the pages added since this device last ran setup.
+                Text("New in Madeira").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Text("Since you last ran setup, Madeira has something new to set up:").font(.title3)
+            } else {
+                Text("Welcome to Madeira").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Text("Madeira runs Windows games on your \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone").")
+                    .font(.title3)
+                Text("A few optional steps get you ready:").foregroundStyle(.secondary)
+            }
             let pages = model.steps
             let offered: [LocalizedStringKey] =
                 (pages.contains(.localDevVPN) ? ["Install LocalDevVPN, which Madeira enables JIT through."] : [])
-                + ["Choose how Madeira enables JIT."]
+                + (pages.contains(.jit) ? ["Choose how Madeira enables JIT."] : [])
                 + (pages.contains(.signIn) ? ["Sign in to Steam in Madeira."] : [])
                 + (pages.contains(.dockClient) ? ["Download Valve's Steam client components for Madeira Dock."] : [])
+                + (pages.contains(.wineMono) ? ["Download Wine Mono, for games built on .NET Framework."] : [])
+                + (pages.contains(.vcRedist) ? ["Install Microsoft's Visual C++ runtime, which many games need."] : [])
             ForEach(offered.indices, id: \.self) { index in point(index + 1, offered[index]) }
             primary("Get started", symbol: "arrow.right") { model.next() }.padding(.top, 8)
             secondary("Skip setup") { model.skip() }
@@ -586,12 +642,88 @@ struct OnboardingView: View {
         }
     }
 
+    /// Wine Mono, offered when this device has none: games built on .NET Framework need it.
+    /// The download continues if the page is left; Settings › .NET Framework shows it.
+    private var wineMonoPage: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            header("Add .NET Framework support", symbol: "shippingbox.and.arrow.backward")
+            Text("Some Windows games are built on Microsoft's .NET Framework. Madeira runs them on Wine Mono, the Wine project's open-source .NET runtime.")
+            if mono.installed {
+                Label("Wine Mono is installed.", systemImage: "checkmark.circle.fill")
+                    .font(.headline).foregroundStyle(.green)
+                primary("Continue", symbol: "arrow.right") { model.next() }
+            } else {
+                Text("Madeira downloads it from WineHQ: about 42 MB, about 130 MB once installed. Most games do not need it; you can also add it later in Settings.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                switch mono.phase {
+                case .downloading(let f), .installing(let f):
+                    VStack(alignment: .leading, spacing: 8) {
+                        ProgressView(value: f)
+                        Text(mono.status).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                case .idle:
+                    if let error = mono.error {
+                        Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
+                    }
+                    primary(mono.error == nil ? "Download Wine Mono" : "Try again", symbol: "arrow.down.circle.fill") {
+                        LogStore.shared.log("[onboarding] Wine Mono download")
+                        mono.install()
+                    }
+                }
+                secondary("Set up later") { model.next() }
+            }
+        }
+    }
+
+    /// Microsoft's Visual C++ runtime (VCRedist.swift), offered while the device does not
+    /// have the pinned version. The download is checked against pinned sums and the DLLs are
+    /// taken out of the installers on the device: no Windows session, nothing restarts. Leaving
+    /// the page keeps the download going; Settings › Visual C++ runtimes shows it.
+    private var vcRedistPage: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            header("Install the Visual C++ runtime", symbol: "puzzlepiece.extension.fill")
+            Text("Many Windows games are built with Microsoft Visual C++ and need its 2015-2022 runtime. Madeira downloads Microsoft's own installers and takes the runtime out of them, for 64-bit and 32-bit games alike. Games find it at their next start.")
+            if redist.complete {
+                Label("The Visual C++ 2015-2022 runtime is installed.", systemImage: "checkmark.circle.fill")
+                    .font(.headline).foregroundStyle(.green)
+                primary("Continue", symbol: "arrow.right") { model.next() }
+            } else {
+                Text("About \(VCRedistPin.totalMegabytes) MB from Microsoft's download servers, checked against pinned SHA-256 sums. No Windows session runs for this. The files stay as Microsoft shipped them, under Microsoft's licence terms for the redistributable.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                switch redist.phase {
+                case .downloading(let f), .installing(let f):
+                    VStack(alignment: .leading, spacing: 8) {
+                        ProgressView(value: f)
+                        Text(redist.status).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                case .idle:
+                    if let error = redist.error {
+                        Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
+                    }
+                    primary(redist.error == nil ? "Download and install" : "Try again", symbol: "arrow.down.circle.fill") {
+                        LogStore.shared.log("[onboarding] Visual C++ runtime install")
+                        redist.install()
+                    }
+                }
+                secondary("Set up later") { model.next() }
+            }
+        }
+    }
+
     private var donePage: some View {
         VStack(alignment: .leading, spacing: 18) {
             header("You're all set", symbol: "checkmark.seal.fill")
-            Text("You can change the JIT method or import a pairing file from Settings › JIT.")
+            if model.steps.contains(.jit) {
+                Text("You can change the JIT method or import a pairing file from Settings › JIT.")
+            }
             if model.steps.contains(.dockClient) {
                 Text("Settings › Steam › Madeira Dock lists the Steam games installed in Madeira's drive_c and starts them.")
+            }
+            if model.steps.contains(.wineMono) {
+                Text("Settings › .NET Framework downloads or removes Wine Mono.")
+            }
+            if model.steps.contains(.vcRedist) {
+                Text("Settings › Visual C++ runtimes installs Microsoft's runtime again, or removes it.")
             }
             Text("You can run this setup again from Settings › JIT or Settings › Steam.").foregroundStyle(.secondary)
             primary("Go to your library", symbol: "square.grid.2x2.fill") { model.finish() }
@@ -612,7 +744,14 @@ struct SteamSettingsSection: View {
     @ObservedObject private var signIn = SteamSignInModel.shared
     @ObservedObject private var dock = MadeiraDockModel.shared
     @ObservedObject private var onboarding = OnboardingModel.shared
+    @ObservedObject private var cloud = SteamCloudSetting.shared
     @State private var confirmSignOut = false
+    /// Settings › Steam › Game language (SteamLanguage); "" follows the device.
+    @State private var language = SteamLanguage.chosen ?? ""
+    /// Settings › Steam › Downloads from PCs on this network (SteamLANSetting).
+    @State private var lanOn = SteamLANSetting.enabled
+    /// A fixed PC address; "" finds the PC through Steam.
+    @State private var lanHost = SteamLANSetting.host
 
     /// Shown when Steam sign-in or Madeira Dock is available.
     static var shown: Bool { SteamSignIn.isEnabled || MadeiraDock.enabled }
@@ -624,6 +763,32 @@ struct SteamSettingsSection: View {
                 Button("Sign out of Steam", role: .destructive) { confirmSignOut = true }
             } else {
                 Button { open(.steamSignIn) } label: { Label("Sign in to Steam", systemImage: "person.crop.circle.badge.plus") }
+            }
+            Picker("Game language", selection: $language) {
+                Text("Device language (\(SteamLanguage.name(SteamLanguage.device)))").tag("")
+                ForEach(SteamLanguage.all, id: \.code) { Text($0.name).tag($0.code) }
+            }
+            .pickerStyle(.navigationLink)
+            .onChange(of: language) { _, value in SteamLanguage.choose(value.isEmpty ? nil : value) }
+            // Off: no Steam Cloud checks, transfers or prompts before Play (docs/STEAM_CLOUD.md).
+            if SteamOwnedLibrary.enabled {
+                Toggle("Steam Cloud saves", isOn: $cloud.on)
+                Toggle("Downloads from PCs on this network", isOn: $lanOn)
+                    .onChange(of: lanOn) { _, value in SteamLANSetting.enabled = value }
+                if lanOn {
+                    LabeledContent("PC address") {
+                        TextField("Automatic", text: $lanHost)
+                            .keyboardType(.decimalPad)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                            .foregroundStyle(lanHost.isEmpty || SteamLANSetting.isValidAddress(lanHost) ? Color.primary : Color.red)
+                    }
+                    .onChange(of: lanHost) { _, value in
+                        let trimmed = value.trimmingCharacters(in: .whitespaces)
+                        if trimmed.isEmpty || SteamLANSetting.isValidAddress(trimmed) { SteamLANSetting.host = trimmed }
+                    }
+                }
             }
             if MadeiraDock.enabled {
                 Button { open(.dock) } label: { Label("Madeira Dock", systemImage: "shippingbox") }
@@ -637,7 +802,7 @@ struct SteamSettingsSection: View {
         } header: {
             Text("Steam")
         } footer: {
-            Text("Madeira keeps a Steam sign-in token in this device's Keychain, for this device only. Signing out removes it.")
+            Text("Game language: the language Steam downloads install, and the one Steam tells the game to use. A game without it gets English. Installed games keep their language until you choose Download in their page.\n\nDownloads from PCs on this network: a game's download comes first from a PC on the same network whose Steam has it installed and up to date, through Steam's local network game transfers (Steam on the PC: same account, Settings › Downloads › Game file transfer over local network on, no download or game running). Anything the PC does not have comes from Steam's servers. Madeira finds the PC through Steam and shows up in the account's devices as \"Madeira\". PC address: only when the PC is not found; its IP address on this network.\n\nMadeira keeps a Steam sign-in token in this device's Keychain, for this device only. Signing out removes it.")
         }
         .confirmationDialog("Sign out of Steam?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign out", role: .destructive) { signIn.signOut() }

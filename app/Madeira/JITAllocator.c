@@ -1,4 +1,5 @@
 #include "JITAllocator.h"
+#include "../../build/madeira_cfg.h"   /* metal-validation (ml1249) */
 
 #include <mach/mach.h>
 #include <mach/vm_map.h>
@@ -370,21 +371,40 @@ void *jit_region_write(JITRegion *region, size_t offset, const void *code, size_
 
 // SIGTRAP handler: skips BRK instruction (PC += 4) and zeros x0.
 // This prevents crashes when BRK is executed without a debugger attached.
+// ml1233: only the JIT protocol's BRK #0xf00d (as Wine's handler does). Any other
+// trap is not ours -- a Swift runtime trap (precondition, force unwrap, overflow)
+// is BRK #1 -- and was skipped too, running on past it with x0 = 0. The handler
+// stays installed for the rest of the app run (from start-up without CS_DEBUGGED,
+// or from jit_arm_trap_fallback before a launch that then fails and keeps the app
+// up), so put the default action back and return: the instruction traps again and
+// the app crashes with a report.
 static void sigtrap_handler(int sig, siginfo_t *info, void *context) {
-    (void)sig;
     (void)info;
     ucontext_t *uc = (ucontext_t *)context;
+    uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    if ((pc & 3) || *(const uint32_t *)(uintptr_t)pc != 0xd43e01a0u /* brk #0xf00d */) {
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof(dfl));
+        dfl.sa_handler = SIG_DFL;
+        sigaction(sig, &dfl, NULL);
+        return;
+    }
     uc->uc_mcontext->__ss.__pc += 4;
     uc->uc_mcontext->__ss.__x[0] = 0;
 }
 
 void jit_install_trap_handler(void) {
-    // Only install if no debugger is attached.
-    // When StikDebug is attached, it handles BRK/SIGTRAP directly.
-    // Our handler would steal signals from the debugger and break the protocol.
+    /* madeira: install unconditionally.
+     *
+     * The original returned early when jit_check_debugged() was already true,
+     * to avoid stealing traps from StikDebug. But a debugger holds the Mach
+     * exception port, which gets first refusal; a BSD SIGTRAP handler only
+     * runs for traps the Mach layer declined. So this cannot pre-empt a
+     * debugger that is actually servicing the protocol -- and when one is
+     * attached but NOT servicing it (a generic JIT-enabler script), the early
+     * return left an unserviced BRK to kill the process. */
     if (jit_check_debugged()) {
-        jit_log("Debugger attached — skipping SIGTRAP handler (debugger handles BRK)");
-        return;
+        jit_log("Debugger attached — installing SIGTRAP handler anyway (fallback only)");
     }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -893,6 +913,20 @@ unsigned long madeira_early_pool_base, madeira_early_pool_size;
 unsigned long madeira_early_intruder_base, madeira_early_intruder_size;   /* ml1135 */
 unsigned madeira_early_intruder_tag, madeira_early_intruder_prot;
 
+/* Read-only views of the above, for callers that cannot take a mutable global.
+ * The values are written once by the constructor below, before main runs, and
+ * never change afterwards -- so this is an access-shape fix, not a lock. */
+void madeira_early_pool_placeholder(unsigned long *base, unsigned long *size) {
+    if (base) *base = madeira_early_pool_base;
+    if (size) *size = madeira_early_pool_size;
+}
+
+void madeira_early_pool_intruder(unsigned long *base, unsigned long *size, unsigned *tag) {
+    if (base) *base = madeira_early_intruder_base;
+    if (size) *size = madeira_early_intruder_size;
+    if (tag)  *tag  = madeira_early_intruder_tag;
+}
+
 __attribute__((constructor(101), used)) static void madeira_early_va_claim(void)
 {
     const vm_address_t win = 0x140000000ul, winsz = 0x8000000ul;       /* 128MB, see ml1037 */
@@ -916,9 +950,13 @@ __attribute__((constructor(101), used)) static void madeira_early_va_claim(void)
      * mapping already sat at ~0x157d00000 before this constructor ran, leaving
      * 253MB above the window; the pool fell back to a 432MB hole below it and FEX
      * rolled its code cache over 52 times (a ~1 s freeze each). Record the first
-     * mapped region above the window so the log can say what it is. */
-    if (!madeira_early_pool_size) {
-        vm_address_t ra = win + winsz;
+     * mapped region above the window so the log can say what it is.
+     * madeira-bcd: also when a placeholder was obtained -- it ends where the first
+     * mapping above it starts (normally the main thread's stack, VM tag 30; on
+     * RDR2's build 470 run a 71MB mapping at 0x159d00000 cut it to 272MB and the
+     * pool to 604MB). */
+    {
+        vm_address_t ra = win + winsz + (vm_address_t)madeira_early_pool_size;
         vm_size_t rs = 0;
         natural_t depth = 0;
         vm_region_submap_info_data_64_t info;
@@ -929,4 +967,22 @@ __attribute__((constructor(101), used)) static void madeira_early_va_claim(void)
             madeira_early_intruder_tag = info.user_tag; madeira_early_intruder_prot = (unsigned)info.protection;
         }
     }
+}
+
+/* ml1249: METAL API VALIDATION ON DEMAND.
+ *
+ * `metal-validation = 1` in Documents/madeira.cfg turns on Metal's own debug
+ * layer for this launch, reporting instead of aborting, and routes NSLog to
+ * stderr so the reports land in the Madeira log. It has to be in the
+ * environment before the first MTLDevice exists, and the app makes one for its
+ * CAMetalLayer long before madeira.cfg is otherwise read -- hence a
+ * constructor. Expensive: diagnostic runs only. */
+__attribute__((constructor(102), used)) static void madeira_metal_validation_opt_in(void)
+{
+    /* Metal API validation for this launch (debug layer, reports instead of aborts). */
+    if (!madeira_cfg_bool("metal-validation", 0)) return;
+    setenv("MTL_DEBUG_LAYER", "1", 1);
+    setenv("MTL_DEBUG_LAYER_ERROR_MODE", "nslog", 1);
+    setenv("MTL_DEBUG_LAYER_WARNING_MODE", "nslog", 1);
+    setenv("CFLOG_FORCE_STDERR", "1", 1);
 }

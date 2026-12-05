@@ -37,11 +37,26 @@ connected identity. UIKit handles independent fingers and cancellation, so
 releasing one of two controls mapped to the same button leaves the other held.
 The pinch recognizer is enabled only during editing.
 
+Once the touch pad has connected, the Session menu (including opening the
+software keyboard) and control editor keep that identity connected with neutral
+input. Late touches are ignored while gameplay controls are suppressed; closing
+the menu accepts fresh input without an XInput disconnect/reconnect. This does
+not connect a pad early while the game is loading. Actually hiding or removing
+all controller mappings still disconnects it, unless the session reservation
+described below is enabled.
+
 Touch and physical buttons combine; triggers use the larger value. A physical
 stick outside its standard XInput dead zone takes priority over touch on that
 stick. Otherwise a deflected touch stick takes priority; resting touch preserves
 the physical value. Touch updates are event-driven and require no polling timer.
 Keyboard/mouse mappings and the existing layout format are retained.
+
+While such a layout shows at least one controller mapping, a touch on the game
+view that misses every control is not sent to the program as a mouse. Some
+games (Dark Souls Remastered) switch to keyboard and mouse prompts on any mouse
+event and then ignore the controller. Touch used as a
+trackpad and a hardware mouse are not affected. `env.MADEIRA_TOUCH_MOUSE = 1`
+always sends such touches, as before; `0` never does.
 
 ## Layouts
 
@@ -147,10 +162,13 @@ While the right stick is the mouse, the page also has its **Vertical speed**
 scale the camera's pitch and yaw differently from a mouse, and a stick cannot
 be compensated by hand the way a wrist does.
 
-The Controller picker's third choice, **XInput and DirectInput**, is for games
+The Controller picker's second choice, **XInput and DirectInput**, is for games
 older than XInput: it exports `MADEIRA_DINPUT_PAD=1` for that launch only (the
 DirectInput device below), since a game reading both APIs may list two
-controllers.
+controllers. The game's choice wins over `env.MADEIRA_DINPUT_PAD` in madeira.cfg
+and is cleared when the session ends (ml1240); the cfg value still applies to
+games left on the other choices. Chosen from the Session menu, it takes effect at
+the next launch.
 
 A layout can also bind an input: in the control editor, a touch control with
 a key or mouse action has a **Controller button for this action** row, and a
@@ -163,6 +181,45 @@ when the app resigns active, everything the mode holds is released.
 
 `MADEIRA_PAD_KBM=0` removes the choice; `[pad-kbm]` logs the mode switching on
 and off and its releases.
+
+## Gyro aim and turbo
+
+Game details › Controls › **Gyro aim & turbo**, and the same page in the
+in-game Session menu, where a change applies at once (`PadAssist.swift`). Both
+are per game, off until turned on, and apply to player 1 only.
+
+**Gyro aim** adds the controller's rotation to the right stick, so the camera
+follows the pad while the stick still works on top of it.
+
+- *Gyro*: **Controller** (any pad GameController reports motion for:
+  DualSense, DualShock 4, Switch Pro, Joy-Con), **This device** (the iPhone or
+  iPad's own gyro, for touch play with the screen held upright), or
+  **Automatic**, the controller's when it has one and the device's otherwise.
+  Pads whose sensors are off until asked have them switched on only while a
+  session uses gyro aim.
+- *Active*: always, or only while holding LT, LB or RB.
+- *Moves*: the **Right stick**, the **Mouse** (8 pixels a degree at 1×), or
+  **Automatic**: the mouse while the game sees no controller from the pad (no
+  controller and no touch controller, or keyboard-and-mouse mode) and the
+  right stick otherwise. With no controller there is nothing to hold, so only
+  *Always* moves the mouse.
+- *Turn with*: twisting the pad flat (yaw) or tilting it like a wheel (roll).
+- *Sensitivity* 0.25× to 4×; 1× is full deflection at 150 degrees a second.
+- *Anti-dead zone* (default 25%, XInput's standard right-stick dead zone):
+  the least deflection any gyro movement gives, so slow aim passes the game's
+  own dead zone. Rotation under 2 degrees a second is ignored, so a still pad
+  does not drift.
+- *Invert* up and down, left and right.
+
+**Turbo** repeats chosen buttons (A, B, X, Y, LB, RB, LT, RT) 5 to 30 times a
+second while they are held, starting pressed. It applies to touch buttons too.
+
+Player 1's sample passes through both after the touch merge, so XInput and the
+HID controller see the result; in keyboard-and-mouse mode it passes through
+before the key feed. Neither applies
+while the library or the Session menu has the pad. Touch play with either on
+keeps the 4 ms poll running without a physical pad. `[pad-assist]` log lines
+record each session's choices and the sensors switching on and off.
 
 ## Player 1 as a HID controller (DualSense, DirectInput)
 
@@ -189,7 +246,10 @@ What the game gets, with `hid`:
   others read as zeros. Sony's libScePad (God of War, other Sony PC ports)
   and SDL's HIDAPI driver see a PS5 pad; DirectInput shows it as Windows does
   (X/Y left stick, Z/Rz right stick, Rx/Ry the triggers, a hat, 15 buttons).
-- Any other pad: a **generic HID gamepad**, pid.codes 1209:4D47, with the
+- Any other pad: stays on **XInput** (`[hid-pad] ... is not a PlayStation pad`),
+  since an XInput game that does not also enumerate DirectInput never sees the
+  generic HID gamepad. `generic` (or `env.MADEIRA_HIDPAD_AUTO_GENERIC = 1` with
+  `hid`) makes it a **generic HID gamepad**, pid.codes 1209:4D47, with the
   object set of the opt-in DirectInput pad below: X/Y and Rx/Ry sticks, Z =
   LT - RT, an 8-way hat, buttons A B X Y LB RB Back Start L3 R3 Guide.
 
@@ -230,9 +290,39 @@ microphone (mute) button, so that bit never sets. Battery level and charging
 come from GCDeviceBattery once a second. Sensors report the pad lying flat,
 the touchpad reports no finger.
 
-Output reports (0x02 over WriteFile or IOCTL_HID_SET_OUTPUT_REPORT) are
-accepted with hidclass's length checks; rumble, adaptive triggers and the
-light bar are not applied to the physical pad by this change.
+Output (ml2106/ml2107): the game's output reports (0x02 over WriteFile or
+IOCTL_HID_SET_OUTPUT_REPORT) are decoded in the wineserver and applied to
+player 1's pad by `app/Madeira/PadOutput.m`: the rumble pair through
+CoreHaptics on the left and right handle, each trigger effect as the closest
+`GCDualSenseAdaptiveTrigger` mode (`Winios/WiniosPadEffects.h`), the light bar
+through `GCDeviceLight`, the player LEDs through `playerIndex`. All three
+rumble flags count (Linux's compatible vibration and haptics select, and the
+firmware-2.24 "improved rumble" flag libScePad and SDL use), as does the motor
+power reduction byte. When the game closes its last handle the motors stop
+and the triggers are released; while the app is inactive the motors stop and
+the triggers go off. `env.MADEIRA_PAD_OUTPUT = 0` keeps the pad as it is.
+
+What iOS allows at all: an app never sees the DualSense's HID reports, its
+USB interfaces or its audio channels; it gets GameController's view only --
+GCDualSenseGamepad state, GCDualSenseAdaptiveTrigger modes (off, feedback,
+weapon, vibration, and the positional variants), GCDeviceLight (light bar
+colour), GCController.playerIndex (four fixed player-LED patterns), GCMotion,
+and CoreHaptics engines from GCDeviceHaptics. So the output side is mapped
+best effort: the classic rumble pair to CoreHaptics intensities, a game's
+trigger effect to the closest Apple trigger mode (bow becomes weapon,
+galloping and machine become vibration), the light bar colour to
+GCDeviceLight. Not reproducible on iOS: the DualSense's audio-driven
+("advanced") haptics -- PC games send those as a sound stream to the pad's
+USB audio interface, which this virtual device does not have, so such games
+fall back to the rumble pair -- the speaker, headset and microphone, the
+microphone LED, arbitrary player-LED patterns, light bar brightness/fade
+settings. CoreHaptics on a game controller only takes plain pattern players
+(the advanced player breaks the engine's connection to gamecontrollerd), so
+each handle plays one continuous event (30 s long) whose intensity follows the
+motor. The event is restarted on the first change of level after 25 s, so a
+level held unchanged for over 30 s goes quiet until the game changes it; there
+is no timer that re-arms it, which after a crash would keep the pad buzzing. A
+failed engine set-up backs off and retries.
 
 Why the wineserver serves it: on desktop Wine a pad reaches hid.dll through
 plugplay/winedevice loading winebus.sys, winehid, hidclass and hidparse. A
@@ -254,13 +344,20 @@ shipped builtins, unchanged.
 Logs: `[hid-pad] ml2100 session mode=... kind=...` (app), `[hid-pad] ml2101
 device dualsense 054c:0ce6 ...` (wineserver), `[hid-pad] ml2102 ... registered
 (4/4 keys)` (first Wine process), then `ml2101 open #n`, `first input report`,
-`feature report 0x.. read`, `first output report`, `ml2104 ... refused` and
-`unsupported ioctl` (each limited to a few lines).
+`feature report 0x.. read`, `[hidpad-out] ml2106 #n via write|ioctl ...`
+(the decoded output report; then a tally at 100, 1000, ... reports), `ml2104
+... refused` and `unsupported ioctl` (each limited to a few lines); the app
+logs what it applied as `[hidpad-out] ml2107 ...` (`haptics ready on ...`,
+`slot n rumble`, `L2:`/`R2:` trigger modes, `lightbar`).
 
 `tests/host/check-hidpad.py` (needs the wine submodule or `WINE_SRC`)
 runs both descriptors through Wine's hidparse.sys and hid.dll and checks every
-report field, the feature reports, the snapshot transport, and the registry
-entries against a fake registry with Wine 11's rules.
+report field, the feature and output reports, the snapshot transport, and the
+registry entries against a fake registry with Wine 11's rules.
+`tests/host/check-pad-output.py` runs the output decoder (USB and Bluetooth
+reports, CRC), the trigger-effect mapping against a transcription of Nielk1's
+TriggerEffectGenerator, the rumble levels and player LEDs, and checks the
+PadOutput/Xcode/GamepadInput/win32u wiring.
 
 ## Audio route with wired controllers
 
@@ -288,6 +385,12 @@ user sees are opt-in (only `1` enables); the others are on unless set to `0`:
 | `MADEIRA_PAD_EARLY_SLOT` | **off** | `1`: player 1 is reserved at session start (see above) |
 | `MADEIRA_PAD_MODE` | XInput | `hid` / `dualsense` / `generic`: player 1 as a HID controller (see above) |
 | `MADEIRA_HIDPAD_XINPUT` | **off** | `1`: in HID mode, player 1 stays an XInput pad as well |
+| `MADEIRA_PAD_OUTPUT` | on | `0`: no rumble/trigger/lightbar output to the pad; `hid` / `xinput`: only that half |
+| `MADEIRA_XINPUT_BATTERY` | on | `0`: XInput reports an unknown battery and no wireless flag (ml2170) |
+| `MADEIRA_WGI_HOST_PADS` | on | `0`: Windows.Gaming.Input lists no controllers (ml2171) |
+| `MADEIRA_XINPUT_ENABLE_FOREGROUND` | on | `0`: a game's XInputEnable(FALSE) zeroes the pad even while its window is in front (ml2115) |
+| `MADEIRA_XINPUT_SLOT0_RECONNECT` | on | `0`: a reconnected player 1 stays in the slot it landed in (ml2172) |
+| `MADEIRA_CLICK_FOCUS` | on | `0`: a tap or click on an already active window leaves its keyboard focus as it is (ml2181, "Keyboard focus" below) |
 
 `[controls-layout] ml1970` logs layout loads, saves, creation and deletion
 (never layout names); `[xinput] ml1990` logs the session slot reservation.
@@ -300,10 +403,140 @@ query. It is hidden unless `env.MADEIRA_DINPUT_PAD = 1` is in madeira.cfg
 otherwise see two controllers. `MADEIRA_DINPUT_TRACE=1` adds a rate-limited
 state trace.
 
-Vibration, battery telemetry, controller-driven navigation of the app itself,
+XInput vibration (ml2106): XInputSetState's two motors play on the pad in
+that slot through CoreHaptics, and XInputGetCapabilities reports motors, when
+`MADEIRA_PAD_OUTPUT` allows it. XInputSetState, XInputEnable and process
+detach forward the motors through `NtUserGamepadOp_SetVibration`; the shipped
+arm64ec xinput1_1-1_4 and xinputuap carry it.
+
+XInput battery (ml2170): XInputGetBatteryInformation reports each pad's
+GameController battery (GCDeviceBattery, read once a second): on its battery,
+`BATTERY_TYPE_NIMH` with EMPTY/LOW/MEDIUM/FULL at 5/20/70 %; charging or full,
+`BATTERY_TYPE_WIRED`/FULL, as Windows shows a pad on a cable; no battery
+information, `BATTERY_TYPE_UNKNOWN`/FULL; the touch controller alone,
+WIRED/FULL. Headset queries answer `BATTERY_TYPE_DISCONNECTED`, and
+XInputGetCapabilities sets `XINPUT_CAPS_WIRELESS` while the pad runs on its
+battery. Before this every host pad read as an unknown battery at EMPTY, which
+some games take for a low battery. `env.MADEIRA_XINPUT_BATTERY = 0` restores
+that. Changes are logged as `[xinput] ml2170 slot=N battery type=T level=L`
+(XInput's numbers: type 1 wired, 3 NiMH, 255 unknown; level 0-3).
+
+Windows.Gaming.Input (ml2171): Wine's windows.gaming.input only lists devices
+that winebus.sys creates, which a Madeira session never runs, so a game that
+reads controllers only through that API (`Gamepad.Gamepads`,
+`RawGameController.RawGameControllers`) saw none. Each connected XInput slot is
+now also a Gamepad there (and a RawGameController: six axes, ten buttons, one
+switch, 045E:028E like XInputGetCapabilitiesEx), read straight from the host
+slot (so a game's XInputEnable does not affect it) and rescanned once a second
+for pads that come and go. Gamepad.Vibration's two motors go to the slot's
+rumble; the trigger motors have no path on iOS and are dropped. Logged as
+`[wgi] ml2171 host pad N listed as a Gamepad` / `removed` (16 lines per
+process, only in games that use the API). `env.MADEIRA_WGI_HOST_PADS = 0` turns it
+off.
+
+A stale XInputEnable(FALSE) (ml2115): many games call XInputEnable(FALSE) when
+their window loses activation and XInputEnable(TRUE) when it comes back. The
+activation messages a window gets while the port restores it and brings it to
+the front at startup can arrive unbalanced, and the game then reads a
+connected pad at rest for the whole session. While XInput is disabled, xinput
+asks win32u (`NtUserGamepadOp_Foreground`, op 3) whether the calling process
+owns the foreground window; if it does, the disable is taken as stale and the
+live state is returned. `env.MADEIRA_XINPUT_ENABLE_FOREGROUND = 0` keeps the
+pad at rest while disabled. Logged (ERR, capped): `[xinput] ml2114
+XInputEnable(0|1) slot0=... foreground=...`, `[xinput] ml2114 first state query
+index=N: connected (host slot)|not connected, XInput enabled|disabled`, and
+once either `ml2115 ... live state` or `ml2114 ... host pad state zeroed
+(reason)`. The op keeps the number and ABI of the pre-2026-10-01 fork's query,
+whose 32-bit xinput builds are still in use; the battery op is 4.
+
+Player 1 after a reconnect (ml2172): GameController can report a pad that
+reconnects as a new controller before the old one leaves. The new one then
+lands in slot 1 while slot 0 is still taken, slot 0 empties a moment later,
+and a game that reads only player 1 sees nothing. When slot 0 has just
+emptied and exactly one controller joined another slot within the last 5 s,
+it is moved to slot 0 (`[xinput] ml2172 slot=N moved to slot 0`); a second
+player's pad that has been connected longer keeps its slot.
+`env.MADEIRA_XINPUT_SLOT0_RECONNECT = 0` leaves it where it landed.
+
+Controller-driven navigation of the app itself,
 shaped (non-round) controls, a layout-wide size slider and a movable top bar
 remain outside this contribution. Binding physical buttons to keyboard/mouse
 controls is the keyboard-and-mouse mode above.
+
+## Foreground window
+
+Nothing on iOS activates a window, so a game whose windows are shown with
+`SWP_NOACTIVATE` is never the foreground window. A game that ignores input
+unless `GetForegroundWindow()` is its own window (Dark Souls Remastered) then
+reads the controller and drops it. While a process polls XInput and the
+foreground window is not one of its own, win32u makes the process's largest
+top-level window foreground and active, checking at most once a second; a
+window of the same process already in front is left alone. `[fg]` logs the first
+activations. `env.MADEIRA_FOREGROUND_FIX = 0` turns this off.
+
+Keyboard focus (ml2181). In front is not always enough: some engines start
+their per-frame input with `GetFocus() == their window` and drop polled input
+(XInput, DirectInput) otherwise, while keyboard messages still reach the
+window. Wine moves the keyboard focus into a top-level window only while it
+activates it, so a window that is already its thread's active window keeps
+whatever focus the thread has, possibly none: a click on it sends no
+`WM_MOUSEACTIVATE`, and `SetForegroundWindow` on the window already in front
+does nothing. On the window's own thread, after a mouse button press
+(win32u `process_mouse_message`, also while the program holds the capture), a
+born-minimized restore (`winios_drv_foreground_if_owner`)
+and the once-a-second foreground check above, `winios_click_focus` focuses the
+top-level window when it is the thread's active window and the focus is
+nowhere inside it, which is what `DefWindowProc` does for `WM_ACTIVATE` on
+Windows. Focus already inside the window (a child control), menu and move/size
+modes, and minimized or disabled windows are left alone. Logged (stderr, 24
+lines): `[winios] ml2181 focus → hwnd H (click|tap|activate) was F now N`.
+`env.MADEIRA_CLICK_FOCUS = 0` turns it off.
+
+The `[xinput] ml2180 state read …` line (win32u, the first 16 input/rest
+transitions per slot) also carries the reading thread's GUI state since ml2181:
+`fg=H(pid P) active=A focus=F capture=C focus-in-fg=0|1 fg-focus=G` (the
+foreground window and its process, the reading thread's own active, focus and
+capture windows, whether that focus lies inside the foreground window, and the
+foreground thread's focus). `focus=0x0` with `active` equal to the game's
+window is the state ml2181 repairs.
+
+What reads a slot: XInputGetState and DirectInput's host joystick
+(`MADEIRA_DINPUT_PAD`) both sample through the same win32u query, so an
+`ml2180 state read index=0` line alone does not show that the game reads
+XInput. xinput prints `[xinput] ml2114 first state query index=N` the first
+time a game calls XInputGetState(Ex) for slot N; when that line exists for
+slots 1-3 but not 0 while `[dinput] ml2116 enumeration: slot0=connected,
+listed` is in the log, the game took the DirectInput joystick as its slot-0
+controller and polls XInput only for the other slots. A game written for
+both APIs tells an XInput pad apart from a DirectInput one by its PnP id
+(the `IG_` marker it looks up through WMI's `Win32_PnPEntity`); the host
+DirectInput joystick has no such entry, so such a game treats it as a generic
+joystick. Choose **XInput** (not "XInput and DirectInput") for such a game.
+A game that reads no XInput is not covered by that rule, and Windows sends raw
+keyboard and mouse input only to the process in front. Horizon Zero Dawn
+(madeira-bcd build 471) showed its window with `SWP_NOACTIVATE` only, reads its
+pad through Windows.Gaming.Input, and nothing was in front at all
+(`GetForegroundWindow()` NULL), so it ignored every key and tap. With
+`env.MADEIRA_INPUT_FOREGROUND = 1` (opt-in), while no window at all is in
+front, a process that polls its messages or receives an injected key or mouse
+event makes its largest visible top-level window (at least 320x200) foreground,
+at most every 250 ms; never while another window is in front. `[fg-none]` logs
+the first activations.
+
+## Windows.Gaming.Input
+
+Wine's windows.gaming.input lists HID devices only, and counts one as a Gamepad
+only when it is an XInput-compatible (winexinput) device, so on iOS a game
+that reads its controller only through `Windows.Gaming.Input.Gamepad` sees
+none: in XInput mode there is no HID device, in HID mode player 1 is a
+DualSense, a raw game controller. With `env.MADEIRA_WGI_HOST_PADS = 1`
+(opt-in), windows.gaming.input.dll (the matching willfaust/wine change;
+`build/wine-pe/build-modules.sh windows.gaming.input` rebuilds it) also lists each connected XInput slot (through `XInputGetState`, i.e. the pads
+described above) as a Gamepad, an Xbox 360 pad to the game; rumble goes back
+through `XInputSetState`. The slots are polled twice a second for arrivals and
+removals; the first poll runs before the game gets its first gamepad list.
+A game reading both APIs could list a pad twice, so it is per game.
+`[wgi-host]` lines log the switch and each slot change.
 
 ## Integration prerequisite
 
@@ -327,7 +560,15 @@ python3 tests/host/check-gamepad.py
 python3 tests/host/check-touch-gamepad.py
 python3 tests/host/check-control-presets.py
 python3 tests/host/check-hidpad.py      # needs the wine submodule or WINE_SRC
+python3 tests/host/check-pad-output.py
+python3 tests/host/check-pad-assist.py
 ```
+
+`wine/tools/tests/xinput-host.c` and `wine/tools/tests/wgi-host-pads.c` are
+native Windows tests of the PE side (XInput, Windows.Gaming.Input) against a
+synthetic host query; `wine/tools/tests/xinput-host.md` has the build lines.
+`docs/CONTROLLERS_ANALYSIS.md` is the audit of the whole path and its
+remaining gaps.
 
 The first compiles production snapshot/query code and checks packets, ranges,
 slots, invalid queries, disconnect/reconnect and concurrent readers/writers.

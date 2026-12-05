@@ -49,7 +49,7 @@ def check(cond, what):
         failures.append(what)
 
 
-swift = config + '\n' + block(lib,'enum SyncEngine: String, CaseIterable, Identifiable') + r'''
+swift = config + '\nfunc L(_ text: String) -> String { text }   // Library.swift\'s lookup; English here\n' + block(lib,'enum SyncEngine: String, CaseIterable, Identifiable') + r'''
 var failed = 0
 func expect(_ cond: Bool, _ what: String) { print((cond ? "PASS: " : "FAIL: ") + what); if !cond { failed += 1 } }
 let docs = MadeiraConfig.documents!
@@ -128,7 +128,7 @@ check('return inproc == nil ? .fastsync : .wine' in engine, 'fastsync is the eng
 check('@State private var engine = SyncEngine.current' in settings and 'Picker("Sync engine"' in settings
       and 'SyncEngine.apply(choice)' in settings and 'ForEach(SyncEngine.allCases)' in settings,
       'Settings: the Sync engine picker writes through SyncEngine.apply')
-check(['Madsync', 'Fastsync (default)', 'Wine standard sync'] == re.findall(r'case \.\w+: return "([^"]+)"', engine),
+check(['Madsync', 'Fastsync (default)', 'Wine standard sync'] == re.findall(r'case \.\w+: return (?:L\()?"([^"]+)"', engine),
       'the picker offers Madsync, Fastsync (default) and Wine standard sync, in that order')
 check('"env.MADEIRA_FASTSYNC"' in settings.split('static let featuredKeys')[1].split(']')[0],
       'All settings leaves env.MADEIRA_FASTSYNC to the picker')
@@ -140,7 +140,8 @@ check('Toggle("Fast synchronization"' in detail and 'Toggle("Fast semaphore wait
 check('if syncEngine != .fastsync {' in detail and 'Choose Fastsync in Settings' in detail,
       'game details: a note says where to choose Fastsync')
 check('if SyncEngine.current == .fastsync {' in apply_env and 'setenv("MADEIRA_FASTSYNC", fastSync == false ? "0" : mode, 1)' in apply_env
-      and 'setenv("MADEIRA_FASTSYNC_SEM", semaphoreFastPath == true ? "1" : "0", 1)' in apply_env,
+      and 'if let sem = semaphoreFastPath { setenv("MADEIRA_FASTSYNC_SEM", sem ? "1" : "0", 1) }' in apply_env
+      and 'else { unsetenv("MADEIRA_FASTSYNC_SEM") }' in apply_env,
       'a launch exports the fastsync switches only when the engine is Fastsync')
 check('static let swapChoices = [0, 1024, 2048, 3072, 4096]' in settings and 'mb > 0 ? String(mb) : nil' in settings,
       'swap tier: Off removes swap-mb (off by default)')

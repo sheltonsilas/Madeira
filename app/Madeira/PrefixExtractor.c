@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -20,6 +21,7 @@ static int parse_octal(const char *s, size_t n) {
     for (size_t i = 0; i < n && s[i]; i++) {
         if (s[i] == ' ' || s[i] == 0) continue;
         if (s[i] < '0' || s[i] > '7') return -1;
+        if (v > (INT_MAX >> 3)) return -1;   // would overflow int
         v = (v << 3) | (s[i] - '0');
     }
     return v;
@@ -70,15 +72,49 @@ int madeira_extract_prefix_tgz(const char *tgz_path, const char *dest_dir) {
         for (int i = 0; i < BLOCK; i++) if (header[i]) { all_zero = 0; break; }
         if (all_zero) break;
 
-        char name[101] = {0};
+        // ustar stores a path longer than 100 bytes as prefix (offset 345, up to
+        // 155 bytes) + '/' + name. Without the prefix every leading directory of
+        // such a path is lost and the file lands in the wrong place. Only POSIX
+        // headers ("ustar\0") have the field; old GNU ones ("ustar  ") keep
+        // other data there.
+        char name[257] = {0};
         memcpy(name, header, 100);
+        if (memcmp(header + 257, "ustar", 6) == 0 && header[345]) {
+            char pfx[156] = {0}, base[101] = {0};
+            memcpy(pfx, header + 345, 155);
+            memcpy(base, header, 100);
+            snprintf(name, sizeof(name), "%s/%s", pfx, base);
+        }
         int size = parse_octal(header + 124, 12);
         char type = header[156];
+        // A bad size field, or one so large that the block padding below
+        // would overflow, means the archive is malformed.
+        if (size < 0 || size > INT_MAX - BLOCK) {
+            fprintf(stderr, "[prefix-extract] bad size field for %s\n", name);
+            gzclose(gz);
+            return -1;
+        }
 
         // Strip leading "prefix/" so files land directly under dest_dir.
         const char *relname = name;
         if (strncmp(relname, "prefix/", 7) == 0) relname += 7;
         else if (strcmp(relname, "prefix") == 0) relname = "";
+
+        // Refuse absolute paths and any ".." component so an entry cannot
+        // land outside dest_dir.
+        int unsafe = relname[0] == '/';
+        for (const char *c = relname; !unsafe && *c; ) {
+            const char *end = strchr(c, '/');
+            size_t len = end ? (size_t)(end - c) : strlen(c);
+            if (len == 2 && c[0] == '.' && c[1] == '.') unsafe = 1;
+            c += len;
+            if (*c == '/') c++;
+        }
+        if (unsafe) {
+            fprintf(stderr, "[prefix-extract] unsafe path rejected: %s\n", name);
+            gzclose(gz);
+            return -1;
+        }
 
         char outpath[1200];
         if (*relname) {
@@ -87,7 +123,7 @@ int madeira_extract_prefix_tgz(const char *tgz_path, const char *dest_dir) {
             snprintf(outpath, sizeof(outpath), "%s", dest_dir);
         }
 
-        if (type == '5' || (type == 0 && name[strlen(name) - 1] == '/')) {
+        if (type == '5' || (type == 0 && name[0] && name[strlen(name) - 1] == '/')) {
             // Directory
             if (*relname) {
                 if (mkdir_p(outpath) != 0) {
