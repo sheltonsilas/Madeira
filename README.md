@@ -18,6 +18,27 @@ are, unmodified, inside a single iOS app.
 > but performance and compatibility vary from game to game, and things change
 > quickly. Expect rough edges.
 
+## This fork: Windows programs
+
+[`sheltonsilas/Madeira`](https://github.com/sheltonsilas/Madeira) adds opening
+Windows programs from the Files app and the share sheet, so an `.exe`, `.msi`,
+`.bat`, `.cmd` or `.lnk` can be started without copying it into `drive_c` by
+hand first:
+
+- Tap a file in the Files app and choose **Open in Madeira**, or use **Import
+  from Files** in the library's executable browser. The file is copied into
+  `wine/drive_c/Imported/` and added to the library.
+- `.msi` installers run through `msiexec /i` and `.lnk` shortcuts through
+  `start`, both in the Windows desktop session; `.exe`, `.bat` and `.cmd` run
+  as usual.
+- Every launch still goes through Madeira's JIT check, so JIT has to be enabled
+  before a program starts.
+
+GitHub Actions builds the unsigned IPA and publishes it to the
+[`latest` pre-release](https://github.com/sheltonsilas/Madeira/releases/tag/latest).
+Sideload that IPA with SideStore or another installer and enable JIT as
+described below. The rest of this README is upstream Madeira's.
+
 ## How it works
 
 | Layer | What it does |
