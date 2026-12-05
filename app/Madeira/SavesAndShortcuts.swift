@@ -44,6 +44,90 @@ final class ShortcutRouter: ObservableObject {
     }
 }
 
+// MARK: - Opened Windows files
+
+/// A .exe, .msi, .bat, .cmd or .lnk opened from Files or the share sheet: copied
+/// into drive_c, added to the library and started through Play (after JIT).
+final class WindowsFileInbox: ObservableObject {
+    static let shared = WindowsFileInbox()
+
+    static let openableExtensions: Set<String> = ["exe", "msi", "bat", "cmd", "lnk"]
+
+    /// What Import from Files offers.
+    static var contentTypes: [UTType] {
+        openableExtensions.sorted().compactMap { UTType(filenameExtension: $0) } + [.data]
+    }
+
+    @Published var error: String?
+
+    func handle(_ url: URL) -> Bool {
+        guard url.isFileURL, Self.openableExtensions.contains(url.pathExtension.lowercased()) else { return false }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let file = try Self.copyIntoDrive(url)
+            let entry = try Self.entry(for: file)
+            LogStore.shared.log("[open-file] \(url.lastPathComponent) -> \(entry.windowsPath)")
+            DispatchQueue.main.async {
+                var chosen = entry
+                if ["msi", "lnk"].contains(file.pathExtension.lowercased()) { chosen.launchMode = "desktop" }
+                let existing = LibraryModel.shared.entries.first {
+                    $0.desktop != true && $0.windowsPath.caseInsensitiveCompare(chosen.windowsPath) == .orderedSame
+                }
+                if existing == nil { LibraryModel.shared.save(chosen) }
+                ShortcutRouter.shared.pendingExe = (existing ?? chosen).windowsPath
+            }
+        } catch {
+            let message = error.localizedDescription
+            LogStore.shared.log("[open-file] \(url.lastPathComponent): \(message)", level: .error)
+            DispatchQueue.main.async {
+                self.error = message
+                LibraryModel.shared.error = message
+            }
+        }
+        return true
+    }
+
+    /// The file inside drive_c: the same file when it is already there, else a copy
+    /// in Imported/<name>/.
+    private static func copyIntoDrive(_ url: URL) throws -> URL {
+        if LibraryModel.relativeToDrive(url) != nil { return url }
+        let fm = FileManager.default
+        let folder = LibraryModel.drive.appendingPathComponent("Imported", isDirectory: true)
+            .appendingPathComponent(url.deletingPathExtension().lastPathComponent, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let destination = folder.appendingPathComponent(url.lastPathComponent)
+        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+        try fm.copyItem(at: url, to: destination)
+        return destination
+    }
+
+    /// The entry for a file inside drive_c; an .msi or .lnk gets a batch file
+    /// beside it that msiexec or the shortcut itself runs.
+    static func entry(for url: URL) throws -> LibraryEntry {
+        let ext = url.pathExtension.lowercased()
+        if LibraryModel.programExtensions.contains(ext) { return try LibraryModel.inspect(url) }
+        guard openableExtensions.contains(ext) else {
+            throw LibraryError.message(L("Only .exe, .msi, .bat, .cmd and .lnk files can be opened."))
+        }
+        guard let relative = LibraryModel.relativeToDrive(url) else {
+            throw LibraryError.message(L("The file must be inside drive_c."))
+        }
+        let windowsPath = "C:\\" + relative.replacingOccurrences(of: "/", with: "\\")
+        let folder = LibraryEntry.folder(of: windowsPath)
+        let name = url.deletingPathExtension().lastPathComponent
+        func quoted(_ text: String) -> String { "\"" + text.replacingOccurrences(of: "%", with: "%%") + "\"" }
+        let body = ext == "msi"
+            ? "@echo off\r\ncd /d \(quoted(folder))\r\nstart /wait \"\" \"C:\\windows\\system32\\msiexec.exe\" /i \(quoted(windowsPath))\r\n"
+            : "@echo off\r\ncd /d \(quoted(folder))\r\nstart /wait \"\" \(quoted(windowsPath))\r\n"
+        let script = url.deletingLastPathComponent().appendingPathComponent("\(name)-\(ext).cmd")
+        try body.write(to: script, atomically: true, encoding: .utf8)
+        var entry = try LibraryModel.inspect(script)
+        entry.title = ext == "msi" ? name + " (installer)" : name
+        return entry
+    }
+}
+
 /// The Steam game a game in the last Dock session asked to start (LibraryModel.steamRunRequest).
 /// The next app run starts it once, if that run begins within 30 minutes.
 enum NextSteamApp {

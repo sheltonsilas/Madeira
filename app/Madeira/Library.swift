@@ -3897,6 +3897,7 @@ struct ExecutableBrowser: View {
     @Environment(\.dismiss) private var dismiss
     @State private var files: [URL] = []
     @State private var error: String?
+    @State private var importing = false
     var body: some View {
         List {
             if let error { Text(error).foregroundStyle(.red) }
@@ -3904,14 +3905,34 @@ struct ExecutableBrowser: View {
                 if file.hasDirectoryPath {
                     NavigationLink { ExecutableBrowser(folder: file, select: select) } label: { Label(file.lastPathComponent, systemImage: "folder") }
                 } else {
-                    Button { do { select(try LibraryModel.inspect(file)) } catch { self.error = error.localizedDescription } } label: {
-                        Label(file.lastPathComponent, systemImage: file.pathExtension.lowercased() == "exe" ? "app.dashed" : "terminal")
+                    Button {
+                        do {
+                            var entry = try WindowsFileInbox.entry(for: file)
+                            if ["msi", "lnk"].contains(file.pathExtension.lowercased()) { entry.launchMode = "desktop" }
+                            select(entry)
+                        } catch { self.error = error.localizedDescription }
+                    } label: {
+                        Label(file.lastPathComponent, systemImage: icon(for: file))
                     }
                 }
             }
-            if files.isEmpty && error == nil { Text("No executables here. Copy files into Madeira/wine/drive_c using Files.").foregroundStyle(.secondary) }
+            if files.isEmpty && error == nil { Text("No programs here. Use Import from Files, or copy files into Madeira/wine/drive_c using Files.").foregroundStyle(.secondary) }
         }.navigationTitle(folder.lastPathComponent)
-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+            ToolbarItem(placement: .primaryAction) {
+                Button { importing = true } label: { Label("Import from Files", systemImage: "square.and.arrow.down") }
+            }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: WindowsFileInbox.contentTypes) { result in
+            switch result {
+            case .success(let url):
+                _ = WindowsFileInbox.shared.handle(url)
+                dismiss()
+            case .failure(let e):
+                self.error = e.localizedDescription
+            }
+        }
         .task {
             do {
                 // ml1163: .bat and .cmd files are listed too (they run through cmd.exe).
@@ -3921,9 +3942,17 @@ struct ExecutableBrowser: View {
                         let isDir = (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                         return URL(fileURLWithPath: url.path, isDirectory: isDir == true)
                     }
-                    .filter { ($0.hasDirectoryPath || LibraryModel.programExtensions.contains($0.pathExtension.lowercased())) && LibraryModel.relativeToDrive($0) != nil }
+                    .filter { ($0.hasDirectoryPath || WindowsFileInbox.openableExtensions.contains($0.pathExtension.lowercased())) && LibraryModel.relativeToDrive($0) != nil }
                     .sorted { if $0.hasDirectoryPath != $1.hasDirectoryPath { return $0.hasDirectoryPath }; return $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
             } catch { self.error = error.localizedDescription }
+        }
+    }
+    private func icon(for file: URL) -> String {
+        switch file.pathExtension.lowercased() {
+        case "exe": return "app.dashed"
+        case "msi": return "shippingbox"
+        case "lnk": return "link"
+        default: return "terminal"
         }
     }
 }

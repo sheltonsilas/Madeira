@@ -44,9 +44,10 @@ struct MadeiraApp: App {
                 }
                 // madeira://jit-network/... (the Madeira JIT shortcut returning, JITNetwork.swift),
                 // else a shared game setup (a .madeirasetup file or madeira://setup?d=..., GameSetupShare.swift),
+                // else an opened .exe, .msi, .bat, .cmd or .lnk file (WindowsFileInbox, SavesAndShortcuts.swift),
                 // else madeira://play?exe=... (Home Screen shortcuts, SavesAndShortcuts.swift).
                 .onOpenURL { url in
-                    if JITNetworkShortcut.shared.handle(url) || GameSetupInbox.shared.handle(url) { return }
+                    if JITNetworkShortcut.shared.handle(url) || GameSetupInbox.shared.handle(url) || WindowsFileInbox.shared.handle(url) { return }
                     ShortcutRouter.shared.handle(url)
                 }
         }
