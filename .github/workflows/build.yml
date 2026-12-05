@@ -2,7 +2,7 @@ name: Build IPA
 
 on:
   push:
-    branches: [main, 'codex/pr-build-*']
+    branches: [main, 'windows-apps', 'codex/pr-build-*']
   pull_request:
   workflow_dispatch:
 
@@ -407,3 +407,41 @@ jobs:
           if-no-files-found: error
           overwrite: true
           compression-level: 0
+
+  release:
+    needs: [plan, reuse, app]
+    if: >-
+      always() && github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/windows-apps' ||
+      github.event_name == 'workflow_dispatch') &&
+      (needs.reuse.result == 'success' || needs.app.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Madeira-ipa
+          path: dist
+      - name: Name the IPA
+        run: |
+          test -s dist/Madeira.ipa
+          mv dist/Madeira.ipa dist/Madeira-WindowsApps.ipa
+          (cd dist && sha256sum Madeira-WindowsApps.ipa > Madeira-WindowsApps.ipa.sha256)
+      - name: Publish the latest pre-release
+        run: |
+          cat > notes.md <<EOF
+          Built by GitHub Actions from ${GITHUB_SHA} on ${GITHUB_REF_NAME}.
+
+          Run Windows programs (.exe, .msi, .bat, .cmd, .lnk) on iPhone and iPad through Wine and FEX-Emu with JIT.
+
+          - The IPA is ad-hoc signed (no certificate) and carries the app's entitlements. Sideload it with SideStore, AltStore, Sideloadly or similar, which re-signs it with your Apple ID.
+          - If the sideloader asks whether to keep app extensions, keep them: the in-app JIT helper runs in one.
+          - Requires iOS 26 or later and JIT (StikDebug, or the built-in StikJIT helper).
+          EOF
+          gh release delete latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create latest --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Latest build (Windows apps)" --notes-file notes.md \
+            dist/Madeira-WindowsApps.ipa dist/Madeira-WindowsApps.ipa.sha256
